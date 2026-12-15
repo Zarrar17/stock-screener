@@ -9,11 +9,11 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 # Sample NSE watchlist (add as many .NS tickers as you want)
 TICKERS = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
-    "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "LT.NS", "TATAMOTORS.NS"
+    "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "LT.NS", "AXISBANK.NS"
 ]
 
 def send_telegram(message):
-    url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
+    url = "https://telegram.org" + BOT_TOKEN + "/sendMessage"
     requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
 
 def calculate_rsi(series, period=14):
