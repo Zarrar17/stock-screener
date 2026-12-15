@@ -46,7 +46,7 @@ def run_screener():
     if matches:
         alert_text = "🚨 *NSE Stock Screener Alert*\n\n" + "\n".join(matches)
         send_telegram(alert_text)
-            else:
+    else:
         send_telegram("✅ Test successful! Your NSE Stock Screener is connected.")
 
 if __name__ == "__main__":
