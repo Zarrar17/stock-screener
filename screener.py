@@ -1,4 +1,4 @@
-nimport os
+import os
 import datetime
 import requests
 import yfinance as yf
@@ -141,4 +141,3 @@ def run_screener():
 
 if __name__ == "__main__":
     run_screener()
-
