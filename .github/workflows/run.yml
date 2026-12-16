@@ -1,9 +1,9 @@
 name: Run Stock Screener
 on:
-  workflow_dispatch: # Allows you to click a button to test manually anytime
+  workflow_dispatch:
   schedule:
-    # Runs every 30 mins during Indian market hours (UTC 03:45 to 10:00 = IST 9:15 AM to 3:30 PM)
-    - cron: '*/30 3-10 * * 1-5'
+    # Runs every 10 mins during NSE market hours (UTC 03:45 to 10:00 = IST 9:15 AM to 3:30 PM)
+    - cron: '*/10 3-10 * * 1-5'
 
 jobs:
   scan:
