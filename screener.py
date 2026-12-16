@@ -1,5 +1,6 @@
 import os
 import datetime
+import pytz
 import requests
 import yfinance as yf
 import pandas as pd
@@ -7,7 +8,7 @@ import pandas as pd
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# 1. Price Drop Watchlist (Checked all day)
+# 1. Price Drop Watchlist
 TARGETS = {
     "DEEPA.NS": {"name": "Deepa Jewellers", "below": 170.0},
     "INTEGRIS.NS": {"name": "Integris Medtech", "below": 475.0}
@@ -33,30 +34,71 @@ INTRADAY_STOCKS = [
 
 def send_telegram(message):
     url = "https://" + "api.telegram.org/bot" + BOT_TOKEN + "/sendMessage"
-    requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
+    resp = requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
+    print("Telegram API status:", resp.status_code)
+
+def detect_smc(df):
+    if len(df) < 15:
+        return None, None
+
+    # 1. Fair Value Gap (FVG)
+    c1_high, c1_low = float(df["High"].iloc[-4]), float(df["Low"].iloc[-4])
+    c3_high, c3_low = float(df["High"].iloc[-2]), float(df["Low"].iloc[-2])
+    curr_close = float(df["Close"].iloc[-1])
+
+    fvg_signal = None
+    if c3_low > c1_high and curr_close >= c3_low:
+        fvg_signal = f"Bullish FVG (₹{c1_high:.2f}–₹{c3_low:.2f})"
+    elif c3_high < c1_low and curr_close <= c3_high:
+        fvg_signal = f"Bearish FVG (₹{c3_high:.2f}–₹{c1_low:.2f})"
+
+    # 2. Order Block (OB)
+    ob_signal = None
+    curr_low = float(df["Low"].iloc[-1])
+    curr_high = float(df["High"].iloc[-1])
+    curr_open = float(df["Open"].iloc[-1])
+
+    for i in range(len(df) - 12, len(df) - 3):
+        o, h, l, c = float(df["Open"].iloc[i]), float(df["High"].iloc[i]), float(df["Low"].iloc[i]), float(df["Close"].iloc[i])
+        next_c = float(df["Close"].iloc[i + 1])
+        next_o = float(df["Open"].iloc[i + 1])
+        body = abs(next_c - next_o)
+        ob_range = max(h - l, 0.01)
+
+        if c < o and next_c > next_o and body > (1.4 * ob_range):
+            if curr_low <= h and curr_close >= l and curr_close > curr_open:
+                ob_signal = f"Bullish OB Bounce (₹{l:.2f}–₹{h:.2f})"
+        elif c > o and next_c < next_o and body > (1.4 * ob_range):
+            if curr_high >= l and curr_close <= h and curr_close < curr_open:
+                ob_signal = f"Bearish OB Reject (₹{l:.2f}–₹{h:.2f})"
+
+    return fvg_signal, ob_signal
 
 def run_screener():
-    alerts = []
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = datetime.datetime.now(ist)
+    print(f"Running scan at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
 
-    # Batch download 12 days of 15-minute intraday data
+    alerts = []
     all_tickers = list(set(INTRADAY_STOCKS + list(TARGETS.keys())))
     raw_data = yf.download(all_tickers, period="12d", interval="15m", group_by="ticker", progress=False)
 
-    # 1. Check Price Drop Targets (Runs anytime)
+    # 1. Check Price Drop Targets
     for ticker, info in TARGETS.items():
         if ticker not in raw_data.columns.get_level_values(0):
             continue
         df = raw_data[ticker].dropna(subset=["Close"])
         if not df.empty:
             curr_price = float(df["Close"].iloc[-1])
+            print(f"Target check {ticker}: ₹{curr_price:.2f} (Target < ₹{info['below']})")
             if curr_price < info["below"]:
                 alerts.append(f"📉 *TARGET HIT - {info['name']}*: ₹{curr_price:.2f} (Below ₹{info['below']})")
 
-    # 2. Check Intraday Setup (Active 9:30 AM to 2:30 PM IST)
+    # 2. Check Intraday Setup
     for ticker in INTRADAY_STOCKS:
         if ticker not in raw_data.columns.get_level_values(0):
             continue
-        df = raw_data[ticker].dropna(subset=["Close", "Volume"]).copy()
+        df = raw_data[ticker].dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
         if len(df) < 50:
             continue
 
@@ -77,29 +119,24 @@ def run_screener():
             continue
 
         curr_time = today_df["Time"].iloc[-1]
-        # Skip first 15 mins (9:15-9:30) and late entries after 2:30 PM IST
-        if curr_time < datetime.time(9, 30) or curr_time > datetime.time(14, 30):
-            continue
 
-        # Calculate Intraday VWAP
+        # Intraday VWAP
         tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3
         cum_vol = today_df["Volume"].sum()
         if cum_vol == 0:
             continue
         vwap = float((tp * today_df["Volume"]).sum() / cum_vol)
 
-        # Previous Day High, Low, Close for Camarilla Levels
+        # Previous Day Camarilla Levels
         prev_h = float(yest_df["High"].max())
         prev_l = float(yest_df["Low"].min())
         prev_c = float(yest_df["Close"].iloc[-1])
         rng = prev_h - prev_l
 
         cam_r3 = prev_c + (rng * 1.1 / 4)
-        cam_r4 = prev_c + (rng * 1.1 / 2)
         cam_s3 = prev_c - (rng * 1.1 / 4)
-        cam_s4 = prev_c - (rng * 1.1 / 2)
 
-        # First 15-min Opening Range (9:15 - 9:30 AM candle)
+        # First 15-min Opening Range
         orb_high = float(today_df["High"].iloc[0])
         orb_low = float(today_df["Low"].iloc[0])
         curr_price = float(today_df["Close"].iloc[-1])
@@ -117,25 +154,48 @@ def run_screener():
         avg_tod_vol = sum(past_vols) / len(past_vols)
         rvol = float(cum_vol) / avg_tod_vol
 
-        # Final High-Probability Signal: RVOL >= 1.6x + VWAP + 15m ORB + Camarilla
-        if rvol >= 1.6:
-            if curr_price > orb_high and curr_price > cam_r3 and curr_price > vwap:
-                level = "R4" if curr_price > cam_r4 else "R3"
+        # Detect FVG & OB
+        fvg_sig, ob_sig = detect_smc(df.tail(20))
+
+        # Trigger at RVOL >= 1.3x + VWAP + (ORB/Camarilla OR FVG/OB)
+        if rvol >= 1.3:
+            bull_structure = (curr_price > orb_high and curr_price > cam_r3)
+            bull_smc = (fvg_sig and "Bullish" in fvg_sig) or (ob_sig and "Bullish" in ob_sig)
+
+            bear_structure = (curr_price < orb_low and curr_price < cam_s3)
+            bear_smc = (fvg_sig and "Bearish" in fvg_sig) or (ob_sig and "Bearish" in ob_sig)
+
+            if curr_price > vwap and (bull_structure or bull_smc):
+                tags = []
+                if bull_structure:
+                    tags.append(f"ORB (₹{orb_high:.2f}) & Cam R3 (₹{cam_r3:.2f})")
+                if fvg_sig and "Bullish" in fvg_sig:
+                    tags.append(fvg_sig)
+                if ob_sig and "Bullish" in ob_sig:
+                    tags.append(ob_sig)
                 alerts.append(
                     f"🚀 *BUY SETUP: {ticker.replace('.NS', '')}*\n"
-                    f"Price: *₹{curr_price:.2f}* | RVOL: *{rvol:.1f}x*\n"
-                    f"Above VWAP (₹{vwap:.2f}), 15m ORB (₹{orb_high:.2f}) & Cam {level} (₹{cam_r3:.2f})"
-                )
-            elif curr_price < orb_low and curr_price < cam_s3 and curr_price < vwap:
-                level = "S4" if curr_price < cam_s4 else "S3"
-                alerts.append(
-                    f"🔻 *SELL SETUP: {ticker.replace('.NS', '')}*\n"
-                    f"Price: *₹{curr_price:.2f}* | RVOL: *{rvol:.1f}x*\n"
-                    f"Below VWAP (₹{vwap:.2f}), 15m ORB (₹{orb_low:.2f}) & Cam {level} (₹{cam_s3:.2f})"
+                    f"Price: *₹{curr_price:.2f}* | RVOL: *{rvol:.1f}x* | VWAP: ₹{vwap:.2f}\n"
+                    f"Triggers: {' + '.join(tags)}"
                 )
 
+            elif curr_price < vwap and (bear_structure or bear_smc):
+                tags = []
+                if bear_structure:
+                    tags.append(f"ORB (₹{orb_low:.2f}) & Cam S3 (₹{cam_s3:.2f})")
+                if fvg_sig and "Bearish" in fvg_sig:
+                    tags.append(fvg_sig)
+                if ob_sig and "Bearish" in ob_sig:
+                    tags.append(ob_sig)
+                alerts.append(
+                    f"🔻 *SELL SETUP: {ticker.replace('.NS', '')}*\n"
+                    f"Price: *₹{curr_price:.2f}* | RVOL: *{rvol:.1f}x* | VWAP: ₹{vwap:.2f}\n"
+                    f"Triggers: {' + '.join(tags)}"
+                )
+
+    print(f"Total alerts found: {len(alerts)}")
     if alerts:
-        header = "⚡ *NSE Intraday High-Probability Alert*\n\n"
+        header = f"⚡ *NSE Intraday Alert ({now_ist.strftime('%I:%M %p')})*\n\n"
         msg = header + "\n\n".join(alerts)
         send_telegram(msg[:4000])
 
