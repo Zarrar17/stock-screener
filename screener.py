@@ -15,7 +15,7 @@ TARGETS = {
     "INTEGRIS.NS": {"name": "Integris Medtech", "below": 475.0}
 }
 
-# 2. All 349 Deduplicated Non-Bank/Non-Financial Custom Stocks (347 CSV + 68 Watchlist merged)
+# 2. All 349 Deduplicated Non-Bank/Non-Financial Custom Stocks
 CUSTOM_NON_BANK_STOCKS = [
     "AARTIIND.NS", "ABB.NS", "ACE.NS", "AEGISLOG.NS", "AEGISVOPAK.NS", "AEROFLEX.NS",
     "AETHER.NS", "AFCONS.NS", "AFFLE.NS", "AKUMS.NS", "ALKALI-BE.NS", "ANTHEM.NS",
@@ -79,7 +79,7 @@ CUSTOM_NON_BANK_STOCKS = [
 ]
 
 def get_combined_non_bank_tickers():
-    """Fetches live Nifty 500 non-bank/non-financial stocks and merges your 349 custom stocks without duplicates."""
+    """Fetches live Nifty 500 non-bank/non-financial stocks and merges your custom stocks without duplicates."""
     urls = [
         "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
         "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
@@ -116,7 +116,6 @@ def get_combined_non_bank_tickers():
         except Exception as e:
             print(f"NSE CSV fetch failed for {url}:", e)
 
-    # Deduplicate and sort alphabetically
     combined = sorted(set(nifty_non_bank + CUSTOM_NON_BANK_STOCKS))
     print(f"Total unique non-bank/non-financial stocks to scan: {len(combined)}")
     return combined
@@ -137,9 +136,9 @@ def detect_smc(df):
 
     fvg_signal = None
     if c3_low > c1_high and curr_close >= c3_low:
-        fvg_signal = f"Bullish FVG (â‚¹{c1_high:.2f}â€“â‚¹{c3_low:.2f})"
+        fvg_signal = f"Bullish FVG (Rs.{c1_high:.2f}-Rs.{c3_low:.2f})"
     elif c3_high < c1_low and curr_close <= c3_high:
-        fvg_signal = f"Bearish FVG (â‚¹{c3_high:.2f}â€“â‚¹{c1_low:.2f})"
+        fvg_signal = f"Bearish FVG (Rs.{c3_high:.2f}-Rs.{c1_low:.2f})"
 
     ob_signal = None
     curr_low = float(df["Low"].iloc[-1])
@@ -155,10 +154,10 @@ def detect_smc(df):
 
         if c < o and next_c > next_o and body > (1.5 * ob_range):
             if curr_low <= h and curr_close >= l and curr_close > curr_open:
-                ob_signal = f"Bullish OB (â‚¹{l:.2f}â€“â‚¹{h:.2f})"
+                ob_signal = f"Bullish OB (Rs.{l:.2f}-Rs.{h:.2f})"
         elif c > o and next_c < next_o and body > (1.5 * ob_range):
             if curr_high >= l and curr_close <= h and curr_close < curr_open:
-                ob_signal = f"Bearish OB (â‚¹{l:.2f}â€“â‚¹{h:.2f})"
+                ob_signal = f"Bearish OB (Rs.{l:.2f}-Rs.{h:.2f})"
 
     return fvg_signal, ob_signal
 
@@ -208,7 +207,8 @@ def analyze_ticker(ticker, df, alerts, top_rvol_tracker):
     curr_price = float(today_df["Close"].iloc[-1])
     top_rvol_tracker.append((rvol, ticker.replace(".NS", ""), curr_price))
 
-    if rvol < 1.4:
+    # Raised to 2.0x to highlight strongest institutional volume movers
+    if rvol < 2.0:
         return
 
     # Camarilla & 15m ORB
@@ -227,9 +227,9 @@ def analyze_ticker(ticker, df, alerts, top_rvol_tracker):
 
     bull_triggers = []
     if curr_price > orb_high:
-        bull_triggers.append(f"ORB (â‚¹{orb_high:.2f})")
+        bull_triggers.append(f"ORB (Rs.{orb_high:.2f})")
     if curr_price > cam_r3:
-        bull_triggers.append(f"Cam R3 (â‚¹{cam_r3:.2f})")
+        bull_triggers.append(f"Cam R3 (Rs.{cam_r3:.2f})")
     if fvg_sig and "Bullish" in fvg_sig:
         bull_triggers.append(fvg_sig)
     if ob_sig and "Bullish" in ob_sig:
@@ -237,9 +237,9 @@ def analyze_ticker(ticker, df, alerts, top_rvol_tracker):
 
     bear_triggers = []
     if curr_price < orb_low:
-        bear_triggers.append(f"ORB (â‚¹{orb_low:.2f})")
+        bear_triggers.append(f"ORB (Rs.{orb_low:.2f})")
     if curr_price < cam_s3:
-        bear_triggers.append(f"Cam S3 (â‚¹{cam_s3:.2f})")
+        bear_triggers.append(f"Cam S3 (Rs.{cam_s3:.2f})")
     if fvg_sig and "Bearish" in fvg_sig:
         bear_triggers.append(fvg_sig)
     if ob_sig and "Bearish" in ob_sig:
@@ -247,13 +247,13 @@ def analyze_ticker(ticker, df, alerts, top_rvol_tracker):
 
     if curr_price > vwap and bull_triggers:
         alerts.append((rvol,
-            f"ðŸš€ *BUY: {ticker.replace('.NS', '')}* | â‚¹{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
-            f"VWAP: â‚¹{vwap:.2f} | {' + '.join(bull_triggers)}"
+            f"\U0001F680 *BUY: {ticker.replace('.NS', '')}* | Rs.{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
+            f"VWAP: Rs.{vwap:.2f} | {' + '.join(bull_triggers)}"
         ))
     elif curr_price < vwap and bear_triggers:
         alerts.append((rvol,
-            f"ðŸ”» *SELL: {ticker.replace('.NS', '')}* | â‚¹{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
-            f"VWAP: â‚¹{vwap:.2f} | {' + '.join(bear_triggers)}"
+            f"\U0001F53B *SELL: {ticker.replace('.NS', '')}* | Rs.{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
+            f"VWAP: Rs.{vwap:.2f} | {' + '.join(bear_triggers)}"
         ))
 
 def run_screener():
@@ -272,7 +272,7 @@ def run_screener():
             if not df.empty:
                 curr_price = float(df["Close"].iloc[-1])
                 if curr_price < info["below"]:
-                    target_alerts.append(f"ðŸ“‰ *TARGET HIT - {info['name']}*: â‚¹{curr_price:.2f} (Below â‚¹{info['below']})")
+                    target_alerts.append(f"\U0001F4C9 *TARGET HIT - {info['name']}*: Rs.{curr_price:.2f} (Below Rs.{info['below']})")
 
     # 2. Scan Combined Non-Bank Nifty 500 + All Custom Stocks in 2 Fast Batches
     tickers = get_combined_non_bank_tickers()
@@ -292,12 +292,12 @@ def run_screener():
     all_messages = target_alerts + top_intraday
 
     if all_messages:
-        header = f"âš¡ *Non-Bank Nifty 500 + Custom SMC ({now_ist.strftime('%I:%M %p')}) ({len(tickers)} scanned)*\n\n"
+        header = f"\u26A1 *Non-Bank Nifty 500 + Custom SMC ({now_ist.strftime('%I:%M %p')}) ({len(tickers)} scanned)*\n\n"
         send_telegram((header + "\n\n".join(all_messages))[:4000])
     else:
         top_rvol_tracker.sort(key=lambda x: x[0], reverse=True)
         leaders = ", ".join([f"{sym} ({rv:.1f}x)" for rv, sym, _ in top_rvol_tracker[:3]]) or "No market data"
-        send_telegram(f"â„¹ï¸ *Scan ({now_ist.strftime('%I:%M %p')}) ({len(tickers)} stocks)*: No full setup yet. Top RVOL: {leaders}")
+        send_telegram(f"\u2139\uFE0F *Scan ({now_ist.strftime('%I:%M %p')}) ({len(tickers)} stocks)*: No full setup yet. Top RVOL: {leaders}")
 
 if __name__ == "__main__":
     run_screener()
