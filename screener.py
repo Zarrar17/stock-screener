@@ -9,13 +9,13 @@ import pandas as pd
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# 1. Price Drop Watchlist (Always checked)
+# 1. Price Drop Watchlist (Always checked alongside Non-Bank Nifty 500)
 TARGETS = {
     "DEEPA.NS": {"name": "Deepa Jewellers", "below": 170.0},
     "INTEGRIS.NS": {"name": "Integris Medtech", "below": 475.0}
 }
 
-# Fallback non-bank stocks if NSE server temporarily times out
+# Fallback non-bank stocks if NSE CSV server is temporarily unreachable
 FALLBACK_NON_BANK_STOCKS = [
     "RELIANCE.NS", "TCS.NS", "INFY.NS", "BHARTIARTL.NS", "ITC.NS",
     "LT.NS", "HCLTECH.NS", "SUNPHARMA.NS", "MARUTI.NS", "M&M.NS",
@@ -24,34 +24,35 @@ FALLBACK_NON_BANK_STOCKS = [
 ]
 
 def get_nifty500_non_bank_tickers():
-    """Fetches Nifty 500 from NSE and excludes all Banks & Financial Services stocks."""
-    url = "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
+    """Fetches official Nifty 500 from NSE and excludes all Banks & Financial Services stocks."""
+    url = "https://nseindia.com"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "text/csv,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     }
     excluded_keywords = [
         "BANK", "FINANCE", "FINSERV", "FINANCIAL", "INSURANCE",
-        "HOUSING", "CREDIT", "CAPITAL", "SECURITIES", "ASSET MANAGEMENT", "MUTHOOT", "MANAPPURAM"
+        "HOUSING", "CREDIT", "CAPITAL", "SECURITIES", "ASSET MANAGEMENT",
+        "MUTHOOT", "MANAPPURAM", "INVESTMENT", "HOLDINGS"
     ]
     try:
         resp = requests.get(url, headers=headers, timeout=15)
         if resp.status_code == 200:
             df = pd.read_csv(io.StringIO(resp.text))
-            # Filter out Financial Services industry
-            df = df[~df["Industry"].astype(str).str.contains("Financial Services", case=False, na=False)]
-            
+            if "Industry" in df.columns:
+                df = df[~df["Industry"].astype(str).str.contains("Financial Services", case=False, na=False)]
+
             tickers = []
             for _, row in df.iterrows():
                 sym = str(row["Symbol"]).strip()
-                comp = str(row["Company Name"]).upper()
+                comp = str(row.get("Company Name", "")).upper()
                 if not sym or sym == "DUMMYHDLVR":
                     continue
                 if any(word in comp for word in excluded_keywords):
                     continue
                 tickers.append(f"{sym}.NS")
-            
-            print(f"Loaded {len(tickers)} non-bank Nifty 500 stocks.")
+
+            print(f"Loaded {len(tickers)} non-bank/non-financial Nifty 500 stocks.")
             return tickers
     except Exception as e:
         print("NSE CSV fetch failed, using fallback non-bank list:", e)
@@ -61,50 +62,47 @@ def send_telegram(message):
     url = "https://" + "api.telegram.org/bot" + BOT_TOKEN + "/sendMessage"
     requests.post(url, json={"chat_id": CHAT_ID, "text": message, "parse_mode": "Markdown"})
 
-def check_1m_surge(ticker, df_1m, surge_1m_alerts):
-    """Checks last 10 completed 1-minute candles for >=1.0% price move + >=3.0x volume."""
-    df_1m = df_1m.dropna(subset=["Open", "Close", "Volume"]).copy()
-    if len(df_1m) < 30:
-        return
+def detect_smc(df):
+    """Detects recent 15m Fair Value Gaps (FVG) and Order Block (OB) retests."""
+    if len(df) < 15:
+        return None, None
 
-    df_1m.index = df_1m.index.tz_convert("Asia/Kolkata")
-    recent_window = df_1m.iloc[-11:-1]
-    baseline_vol = float(df_1m["Volume"].iloc[-41:-11].mean())
-    if baseline_vol <= 0:
-        return
+    # 1. Fair Value Gap (FVG)
+    c1_high, c1_low = float(df["High"].iloc[-4]), float(df["Low"].iloc[-4])
+    c3_high, c3_low = float(df["High"].iloc[-2]), float(df["Low"].iloc[-2])
+    curr_close = float(df["Close"].iloc[-1])
 
-    best_move = 0.0
-    best_msg = None
-    best_vol_ratio = 0.0
+    fvg_signal = None
+    if c3_low > c1_high and curr_close >= c3_low:
+        fvg_signal = f"Bullish FVG (₹{c1_high:.2f}–₹{c3_low:.2f})"
+    elif c3_high < c1_low and curr_close <= c3_high:
+        fvg_signal = f"Bearish FVG (₹{c3_high:.2f}–₹{c1_low:.2f})"
 
-    for idx, row in recent_window.iterrows():
-        o = float(row["Open"])
-        c = float(row["Close"])
-        v = float(row["Volume"])
-        if o <= 0:
-            continue
+    # 2. Order Block (OB)
+    ob_signal = None
+    curr_low = float(df["Low"].iloc[-1])
+    curr_high = float(df["High"].iloc[-1])
+    curr_open = float(df["Open"].iloc[-1])
 
-        pct_move = ((c - o) / o) * 100
-        vol_ratio = v / baseline_vol
+    for i in range(len(df) - 12, len(df) - 3):
+        o, h, l, c = float(df["Open"].iloc[i]), float(df["High"].iloc[i]), float(df["Low"].iloc[i]), float(df["Close"].iloc[i])
+        next_c = float(df["Close"].iloc[i + 1])
+        next_o = float(df["Open"].iloc[i + 1])
+        body = abs(next_c - next_o)
+        ob_range = max(h - l, 0.01)
 
-        if abs(pct_move) >= 1.0 and vol_ratio >= 3.0:
-            if abs(pct_move) > abs(best_move):
-                best_move = pct_move
-                best_vol_ratio = vol_ratio
-                candle_time = idx.strftime("%I:%M %p")
-                direction = "⚡ 1m SURGE" if pct_move > 0 else "🔻 1m DUMP"
-                best_msg = (
-                    f"{direction}: *{ticker.replace('.NS', '')}* | ₹{c:.2f}\n"
-                    f"1m Move: *{pct_move:+.2f}%* at {candle_time} | Vol: *{vol_ratio:.1f}x*"
-                )
+        if c < o and next_c > next_o and body > (1.5 * ob_range):
+            if curr_low <= h and curr_close >= l and curr_close > curr_open:
+                ob_signal = f"Bullish OB Bounce (₹{l:.2f}–₹{h:.2f})"
+        elif c > o and next_c < next_o and body > (1.5 * ob_range):
+            if curr_high >= l and curr_close <= h and curr_close < curr_open:
+                ob_signal = f"Bearish OB Reject (₹{l:.2f}–₹{h:.2f})"
 
-    if best_msg:
-        surge_1m_alerts.append((best_vol_ratio, best_msg))
+    return fvg_signal, ob_signal
 
-def check_15m_surge(ticker, df_15m, surge_15m_alerts):
-    """Checks latest 15m candle for sudden volume & price surge OR high Time-of-Day RVOL surge."""
-    df = df_15m.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
-    if len(df) < 30:
+def analyze_ticker(ticker, df, alerts):
+    df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if len(df) < 50:
         return
 
     df.index = df.index.tz_convert("Asia/Kolkata")
@@ -116,58 +114,100 @@ def check_15m_surge(ticker, df_15m, surge_15m_alerts):
         return
 
     today = dates[-1]
+    yesterday = dates[-2]
     today_df = df[df["Date"] == today].copy()
-    if len(today_df) < 2:
+    yest_df = df[df["Date"] == yesterday]
+
+    if len(today_df) < 4 or yest_df.empty:
         return
 
     curr_time = today_df["Time"].iloc[-1]
-    if curr_time < datetime.time(9, 25) or curr_time > datetime.time(15, 15):
+    # Active intraday window: 9:30 AM to 2:30 PM IST
+    if curr_time < datetime.time(9, 30) or curr_time > datetime.time(14, 30):
         return
 
-    curr_open = float(today_df["Open"].iloc[-1])
+    # Intraday VWAP
+    tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3
+    cum_vol = today_df["Volume"].sum()
+    if cum_vol == 0:
+        return
+    vwap = float((tp * today_df["Volume"]).sum() / cum_vol)
+
+    # Previous Day Camarilla Levels
+    prev_h = float(yest_df["High"].max())
+    prev_l = float(yest_df["Low"].min())
+    prev_c = float(yest_df["Close"].iloc[-1])
+    rng = prev_h - prev_l
+
+    cam_r3 = prev_c + (rng * 1.1 / 4)
+    cam_r4 = prev_c + (rng * 1.1 / 2)
+    cam_s3 = prev_c - (rng * 1.1 / 4)
+    cam_s4 = prev_c - (rng * 1.1 / 2)
+
+    # First 15-min Opening Range
+    orb_high = float(today_df["High"].iloc[0])
+    orb_low = float(today_df["Low"].iloc[0])
     curr_price = float(today_df["Close"].iloc[-1])
-    curr_candle_vol = float(today_df["Volume"].iloc[-1])
-    day_open = float(today_df["Open"].iloc[0])
 
-    # 1. Single 15m Candle Surge (>= 1.2% move in 15m + >= 3.0x recent candle volume)
-    recent_vols = df["Volume"].iloc[-11:-1]
-    avg_candle_vol = float(recent_vols.mean()) if len(recent_vols) > 0 else 0
-    candle_vol_ratio = (curr_candle_vol / avg_candle_vol) if avg_candle_vol > 0 else 0
-    candle_pct = ((curr_price - curr_open) / curr_open) * 100 if curr_open > 0 else 0
-
-    # 2. Cumulative Day Volume & Price Surge (Time-of-Day RVOL >= 2.0x + >= 2.0% day move)
-    cum_vol = float(today_df["Volume"].sum())
+    # Time-of-Day Relative Volume (RVOL)
     past_vols = []
     for d in dates[-11:-1]:
         past_day = df[(df["Date"] == d) & (df["Time"] <= curr_time)]
         if not past_day.empty:
             past_vols.append(float(past_day["Volume"].sum()))
 
-    avg_tod_vol = (sum(past_vols) / len(past_vols)) if past_vols else 0
-    tod_rvol = (cum_vol / avg_tod_vol) if avg_tod_vol > 0 else 0
-    day_pct = ((curr_price - day_open) / day_open) * 100 if day_open > 0 else 0
+    if not past_vols or sum(past_vols) == 0:
+        return
 
-    if candle_vol_ratio >= 3.0 and abs(candle_pct) >= 1.2:
-        direction = "🚀 15m SURGE" if candle_pct > 0 else "📉 15m DUMP"
-        surge_15m_alerts.append((candle_vol_ratio,
-            f"{direction}: *{ticker.replace('.NS', '')}* | ₹{curr_price:.2f}\n"
-            f"15m Move: *{candle_pct:+.2f}%* (Day: {day_pct:+.2f}%) | 15m Vol: *{candle_vol_ratio:.1f}x*"
-        ))
-    elif tod_rvol >= 2.0 and abs(day_pct) >= 2.0:
-        direction = "🔥 DAY VOLUME SURGE" if day_pct > 0 else "❄️ DAY VOLUME DUMP"
-        surge_15m_alerts.append((tod_rvol,
-            f"{direction}: *{ticker.replace('.NS', '')}* | ₹{curr_price:.2f}\n"
-            f"Day Move: *{day_pct:+.2f}%* | Cumulative RVOL: *{tod_rvol:.1f}x*"
-        ))
+    avg_tod_vol = sum(past_vols) / len(past_vols)
+    rvol = float(cum_vol) / avg_tod_vol
+
+    # Detect Fair Value Gap & Order Block on recent 15m candles
+    fvg_sig, ob_sig = detect_smc(df.tail(20))
+
+    # Signal Logic: RVOL >= 1.8x + VWAP + (ORB/Camarilla OR FVG/OB)
+    if rvol >= 1.8:
+        bull_structure = (curr_price > orb_high and curr_price > cam_r3)
+        bull_smc = (fvg_sig and "Bullish" in fvg_sig) or (ob_sig and "Bullish" in ob_sig)
+
+        bear_structure = (curr_price < orb_low and curr_price < cam_s3)
+        bear_smc = (fvg_sig and "Bearish" in fvg_sig) or (ob_sig and "Bearish" in ob_sig)
+
+        if curr_price > vwap and (bull_structure or bull_smc):
+            tags = []
+            if bull_structure:
+                level = "R4" if curr_price > cam_r4 else "R3"
+                tags.append(f"ORB (₹{orb_high:.2f}) & Cam {level} (₹{cam_r3:.2f})")
+            if fvg_sig and "Bullish" in fvg_sig:
+                tags.append(fvg_sig)
+            if ob_sig and "Bullish" in ob_sig:
+                tags.append(ob_sig)
+            alerts.append((rvol,
+                f"🚀 *BUY: {ticker.replace('.NS', '')}* | ₹{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
+                f"VWAP: ₹{vwap:.2f} | {' + '.join(tags)}"
+            ))
+
+        elif curr_price < vwap and (bear_structure or bear_smc):
+            tags = []
+            if bear_structure:
+                level = "S4" if curr_price < cam_s4 else "S3"
+                tags.append(f"ORB (₹{orb_low:.2f}) & Cam {level} (₹{cam_s3:.2f})")
+            if fvg_sig and "Bearish" in fvg_sig:
+                tags.append(fvg_sig)
+            if ob_sig and "Bearish" in ob_sig:
+                tags.append(ob_sig)
+            alerts.append((rvol,
+                f"🔻 *SELL: {ticker.replace('.NS', '')}* | ₹{curr_price:.2f} (RVOL: *{rvol:.1f}x*)\n"
+                f"VWAP: ₹{vwap:.2f} | {' + '.join(tags)}"
+            ))
 
 def run_screener():
     ist = pytz.timezone("Asia/Kolkata")
     now_ist = datetime.datetime.now(ist)
-    print(f"Starting Non-Bank Nifty 500 Volume & Price Surge scan at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
+    print(f"Starting Non-Bank Nifty 500 Smart-Money scan at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
 
     target_alerts = []
-    surge_1m_alerts = []
-    surge_15m_alerts = []
+    intraday_alerts = []
 
     # 1. Check Price Drop Targets
     target_data = yf.download(list(TARGETS.keys()), period="5d", interval="15m", group_by="ticker", progress=False)
@@ -179,43 +219,30 @@ def run_screener():
                 if curr_price < info["below"]:
                     target_alerts.append(f"📉 *TARGET HIT - {info['name']}*: ₹{curr_price:.2f} (Below ₹{info['below']})")
 
-    # 2. Scan Non-Bank Nifty 500 in batches of 100
+    # 2. Scan Non-Bank Nifty 500 in 2 fast batches
     tickers = get_nifty500_non_bank_tickers()
-    batch_size = 100
+    batch_size = 210
     for i in range(0, len(tickers), batch_size):
         batch = tickers[i:i + batch_size]
+        raw_data = yf.download(batch, period="12d", interval="15m", group_by="ticker", progress=False, threads=True)
+        if raw_data.empty:
+            continue
+        available_tickers = raw_data.columns.get_level_values(0)
+        for ticker in batch:
+            if ticker in available_tickers:
+                analyze_ticker(ticker, raw_data[ticker], intraday_alerts)
 
-        # A. 1-Minute Volume + Price Surge (>=1% in 1m + >=3x vol)
-        raw_1m = yf.download(batch, period="1d", interval="1m", group_by="ticker", progress=False, threads=True)
-        if not raw_1m.empty:
-            avail_1m = raw_1m.columns.get_level_values(0)
-            for ticker in batch:
-                if ticker in avail_1m:
-                    check_1m_surge(ticker, raw_1m[ticker], surge_1m_alerts)
+    # Sort by highest RVOL first and keep top 10
+    intraday_alerts.sort(key=lambda x: x[0], reverse=True)
+    top_intraday = [msg for _, msg in intraday_alerts[:10]]
 
-        # B. 15-Minute & Intraday Volume + Price Surge
-        raw_15m = yf.download(batch, period="12d", interval="15m", group_by="ticker", progress=False, threads=True)
-        if not raw_15m.empty:
-            avail_15m = raw_15m.columns.get_level_values(0)
-            for ticker in batch:
-                if ticker in avail_15m:
-                    check_15m_surge(ticker, raw_15m[ticker], surge_15m_alerts)
-
-    # Sort by highest volume spike and keep top 7 each
-    surge_1m_alerts.sort(key=lambda x: x[0], reverse=True)
-    surge_15m_alerts.sort(key=lambda x: x[0], reverse=True)
-
-    top_1m = [msg for _, msg in surge_1m_alerts[:7]]
-    top_15m = [msg for _, msg in surge_15m_alerts[:7]]
-
-    all_messages = target_alerts + top_1m + top_15m
-    print(f"Total surge alerts: {len(all_messages)} (1m: {len(top_1m)}, 15m/Day: {len(top_15m)})")
+    all_messages = target_alerts + top_intraday
+    print(f"Total alerts triggered: {len(all_messages)}")
 
     if all_messages:
-        header = f"⚡ *Non-Bank Nifty 500 Surge Alert ({now_ist.strftime('%I:%M %p')})*\n\n"
+        header = f"⚡ *Non-Bank Nifty 500 SMC Alert ({now_ist.strftime('%I:%M %p')})*\n\n"
         full_msg = header + "\n\n".join(all_messages)
         send_telegram(full_msg[:4000])
 
 if __name__ == "__main__":
     run_screener()
-
